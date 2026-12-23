@@ -488,6 +488,133 @@ async def resolve(request: Request):
         return JSONResponse({"ok": False, "error": MSG_GENERIC}, status_code=200)
 
 
+
+
+# ---------------------------------------------------------------- debug (مؤقت)
+@app.post("/api/debug")
+async def debug(request: Request):
+    body = await request.json()
+    url = (body.get("url") or "").strip()
+    out = []
+
+    def rec(name, fn):
+        try:
+            out.append({"name": name, **fn()})
+        except Exception as e:
+            out.append({"name": name, "err": f"{type(e).__name__}: {str(e)[:120]}"})
+
+    def probe(u, ua, extra=None):
+        h = {"User-Agent": ua}
+        if extra:
+            h.update(extra)
+        try:
+            r = urllib.request.urlopen(urllib.request.Request(u, headers=h), timeout=20)
+            body = r.read(400000).decode("utf-8", "ignore")
+            return r.status, body
+        except urllib.error.HTTPError as e:
+            return e.code, e.read(2000).decode("utf-8", "ignore")
+
+    low = url.lower()
+    if "instagram.com" in low:
+        m = IG_RE.search(url)
+        code = m.group(2) if m else ""
+        kind = ("p" if m and m.group(1) in ("p", "tv") else "reel") if m else "p"
+
+        def s_embed_bot():
+            st, b = probe(f"https://www.instagram.com/{kind}/{code}/embed/captioned/", UA_CRAWL)
+            return {"status": st, "len": len(b), "ctx": '"contextJSON"' in b, "login": "login" in b[:5000].lower()}
+
+        def s_embed_desk():
+            st, b = probe(f"https://www.instagram.com/{kind}/{code}/embed/captioned/?cr=1&v=14", UA_DESK)
+            return {"status": st, "len": len(b), "ctx": '"contextJSON"' in b, "og": b.count('property="og:image"')}
+
+        def s_a1():
+            st, b = probe(f"https://www.instagram.com/{kind}/{code}/?__a=1&__d=dis", UA_DESK, {"Accept": "application/json"})
+            return {"status": st, "len": len(b), "json": b.strip().startswith("{"), "head": b[:80]}
+
+        def s_graphql():
+            variables = urllib.parse.quote(json.dumps({"shortcode": code}))
+            u = f"https://www.instagram.com/graphql/query/?doc_id=8845758582119845&variables={variables}"
+            st, b = probe(u, UA_DESK, {"Accept": "*/*", "X-IG-App-ID": "936619743392459"})
+            return {"status": st, "len": len(b), "json": b.strip().startswith("{"), "head": b[:100]}
+
+        def s_oembed():
+            st, b = probe("https://api.instagram.com/oembed/?url=https://www.instagram.com/%s/%s/" % (kind, code), UA_DESK)
+            return {"status": st, "len": len(b), "json": b.strip().startswith("{"), "head": b[:100]}
+
+        def s_api():
+            med = ig_media_id(code) if code else 0
+            st, b = probe(f"https://i.instagram.com/api/v1/media/{med}/info/",
+                          "Instagram 219.0.0.12.117 Android (33/13; 420dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 346145796)",
+                          {"X-IG-App-ID": "936619743392459"})
+            return {"status": st, "len": len(b), "items": b.count('"pk"'), "head": b[:100]}
+
+        def s_media():
+            try:
+                class NR(urllib.request.HTTPRedirectHandler):
+                    def redirect_request(self, req, fp, code_, msg, headers, newurl):
+                        return None
+                op = urllib.request.build_opener(NR)
+                op.open(urllib.request.Request(f"https://www.instagram.com/{kind}/{code}/media/?size=l",
+                                               headers={"User-Agent": UA_DESK}), timeout=20)
+                return {"loc": None}
+            except urllib.error.HTTPError as he:
+                return {"loc": (he.headers.get("Location") or "")[:120]}
+
+        rec("ig_embed_googlebot", s_embed_bot)
+        rec("ig_embed_desktop", s_embed_desk)
+        rec("ig_a1", s_a1)
+        rec("ig_graphql", s_graphql)
+        rec("ig_oembed", s_oembed)
+        rec("ig_api", s_api)
+        rec("ig_media", s_media)
+
+    elif "x.com" in low or "twitter.com" in low:
+        tid = re.search(r"/status/(\d+)", url)
+        tid = tid.group(1) if tid else ""
+
+        def s_synd():
+            st, b = probe(f"https://cdn.syndication.twimg.com/tweet-result?id={tid}&lang=en&token=a", UA_DESK, {"Referer": "https://x.com/"})
+            return {"status": st, "len": len(b), "json": b.strip().startswith("{"), "head": b[:100]}
+
+        def s_page_bot():
+            st, b = probe(f"https://x.com/i/status/{tid}", UA_CRAWL)
+            return {"status": st, "len": len(b), "ogimg": b.count('property="og:image"'), "ogvid": b.count('property="og:video"')}
+
+        def s_page_desk():
+            st, b = probe(f"https://x.com/i/status/{tid}", UA_DESK)
+            return {"status": st, "len": len(b), "ogimg": b.count('property="og:image"'), "ogvid": b.count('property="og:video"')}
+
+        def s_ytdlp():
+            info = ytdlp_json(url)
+            return {"video": bool(pick_video(info)), "thumbs": len(info.get("thumbnails") or []),
+                    "ext": info.get("ext")}
+
+        rec("x_syndication", s_synd)
+        rec("x_page_googlebot", s_page_bot)
+        rec("x_page_desktop", s_page_desk)
+        rec("x_ytdlp", s_ytdlp)
+
+    elif "facebook.com" in low or "fb.watch" in low:
+        def s_post_plugin():
+            st, b = probe("https://www.facebook.com/plugins/post.php?show_text=false&href=" + urllib.parse.quote(url, safe=""), UA_CRAWL)
+            return {"status": st, "len": len(b), "img": b.count("scontent"), "og": b.count('property="og:image"')}
+
+        def s_page_bot():
+            st, b = probe(url, UA_CRAWL)
+            return {"status": st, "len": len(b), "ogimg": b.count('property="og:image"'), "scontent": b.count("scontent")}
+
+        def s_ytdlp():
+            info = ytdlp_json(url)
+            return {"video": bool(pick_video(info)), "thumbs": len(info.get("thumbnails") or [])}
+
+        rec("fb_post_plugin", s_post_plugin)
+        rec("fb_page_googlebot", s_page_bot)
+        rec("fb_ytdlp", s_ytdlp)
+
+    return {"url": url, "results": out}
+
+
 @app.get("/api/file")
 def file_proxy(t: str, dl: int = 0):
     payload = unsign(t)
