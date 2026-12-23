@@ -121,7 +121,7 @@ footer a{color:#7E7767}
 
   <div class="hero">
     <h1>الصق اللينك.<br><i>هات الملف على طول.</i></h1>
-    <p>صورة أو فيديو من إنستجرام، فيسبوك، X، تيك توك — تنزيل مباشر <b style="color:#E7BC63">بأعلى جودة أصلية</b>، من غير أي ضغط أو تصغير.</p>
+    <p>صور وفيديوهات من إنستجرام، فيسبوك، X، تيك توك — تنزيل مباشر <b style="color:#E7BC63">بأعلى جودة أصلية</b>، من غير أي ضغط أو تصغير.</p>
   </div>
 
   <div class="card">
@@ -265,6 +265,20 @@ function render(d){
     note.className = "meta";
     note.innerHTML = `<span class="nm">${items.length} ملفات في البوست ده</span>`;
     resultEl.appendChild(note);
+
+    const all = document.createElement("button");
+    all.className = "btn";
+    all.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 11 5 5 5-5"/><path d="M4 20h16"/></svg> حفظ الكل (${items.length})`;
+    all.onclick = () => {
+      items.forEach((it, i) => setTimeout(() => {
+        const a = document.createElement("a");
+        a.href = WORKER + it.download; a.setAttribute("download", it.name);
+        document.body.appendChild(a); a.click(); a.remove();
+      }, i * 1500));
+      all.textContent = "بيحفظ…";
+      setTimeout(() => { all.textContent = "حفظ الكل (" + items.length + ")"; }, items.length * 1500 + 800);
+    };
+    resultEl.appendChild(all);
   }
 }
 
