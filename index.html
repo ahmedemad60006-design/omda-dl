@@ -87,6 +87,7 @@ header{display:flex; align-items:center; gap:12px; padding:22px 2px 6px}
   aspect-ratio:9/12; display:grid; place-items:center}
 .preview.land{aspect-ratio:16/9}
 .preview img,.preview video{width:100%; height:100%; object-fit:contain; display:block; background:#000}
+.hint{font-size:11.5px; color:#8A8477; text-align:center; line-height:1.9; margin-top:-2px}
 .meta{display:flex; align-items:center; justify-content:space-between; gap:10px; font-size:12px; color:var(--dim)}
 .meta .nm{overflow:hidden; text-overflow:ellipsis; white-space:nowrap; direction:ltr; text-align:left; flex:1}
 .grid{display:grid; grid-template-columns:1fr 1fr; gap:8px}
@@ -227,9 +228,22 @@ function render(d){
     meta.innerHTML = `<span class="nm">${it.name}</span><span>${humanSize(it.size)}</span>`;
     resultEl.appendChild(meta);
 
+    const hint = document.createElement("div");
+    hint.className = "hint";
+    hint.textContent = it.type === "video"
+      ? "دوس مطول على الفيديو ← حفظ في الصور"
+      : "دوس مطول على الصورة ← حفظ في الصور";
+    resultEl.appendChild(hint);
+
+    const share = document.createElement("button");
+    share.className = "btn";
+    share.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M5 14v5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5"/></svg> حفظ في الصور`;
+    share.onclick = () => saveToPhotos([it], share);
+    resultEl.appendChild(share);
+
     const a = document.createElement("a");
-    a.className = "btn"; a.href = WORKER + it.download; a.setAttribute("download", it.name);
-    a.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 11 5 5 5-5"/><path d="M4 20h16"/></svg> حفظ الملف`;
+    a.className = "btn ghost"; a.href = WORKER + it.download; a.setAttribute("download", it.name);
+    a.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 11 5 5 5-5"/><path d="M4 20h16"/></svg> تنزيل عادي (ملفات)`;
     resultEl.appendChild(a);
 
     const copy = document.createElement("button");
@@ -268,17 +282,42 @@ function render(d){
 
     const all = document.createElement("button");
     all.className = "btn";
-    all.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 11 5 5 5-5"/><path d="M4 20h16"/></svg> حفظ الكل (${items.length})`;
-    all.onclick = () => {
+    all.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M5 14v5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5"/></svg> حفظ الكل في الصور (${items.length})`;
+    all.onclick = () => saveToPhotos(items, all);
+    resultEl.appendChild(all);
+  }
+}
+
+async function saveToPhotos(items, btn){
+  if(!btn) return;
+  const original = btn.innerHTML;
+  btn.disabled = true;
+  try{
+    const files = [];
+    for(let i=0;i<items.length;i++){
+      const it = items[i];
+      btn.innerHTML = items.length > 1 ? `بنجهز ${i+1}/${items.length}…` : "بنجهز الملف…";
+      const res = await fetch(WORKER + it.preview);
+      if(!res.ok) throw new Error("fetch " + res.status);
+      const blob = await res.blob();
+      const type = blob.type || (it.type === "video" ? "video/mp4" : "image/jpeg");
+      files.push(new File([blob], it.name, {type}));
+    }
+    if(navigator.canShare && navigator.canShare({files})){
+      await navigator.share({files});
+      btn.innerHTML = "تم ✓";
+    }else{
       items.forEach((it, i) => setTimeout(() => {
         const a = document.createElement("a");
         a.href = WORKER + it.download; a.setAttribute("download", it.name);
         document.body.appendChild(a); a.click(); a.remove();
-      }, i * 1500));
-      all.textContent = "بيحفظ…";
-      setTimeout(() => { all.textContent = "حفظ الكل (" + items.length + ")"; }, items.length * 1500 + 800);
-    };
-    resultEl.appendChild(all);
+      }, i * 1200));
+      btn.innerHTML = "المشاركة مش متاحة — بننزّل عادي";
+    }
+  }catch(e){
+    btn.innerHTML = "المشاركة اتلغت";
+  }finally{
+    setTimeout(() => { btn.disabled = false; btn.innerHTML = original; }, 2600);
   }
 }
 
