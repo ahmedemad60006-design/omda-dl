@@ -109,7 +109,8 @@ def pick_video(info: dict):
         h = f.get("height") or 0
         if not h and f.get("vcodec") in (None, ""):
             continue
-        score = min(h, 1080) + (60 if f.get("acodec") not in (None, "none") else 0)
+        # أعلى جودة متاحة، من غير أي سقف
+        score = h + (60 if f.get("acodec") not in (None, "none") else 0) + (10 if f.get("ext") == "mp4" else 0)
         if score > best_score:
             best_score, best = score, f
     if best:
