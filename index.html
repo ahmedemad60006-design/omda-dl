@@ -288,36 +288,70 @@ function render(d){
   }
 }
 
+const fileCache = new Map();
+
 async function saveToPhotos(items, btn){
   if(!btn) return;
   const original = btn.innerHTML;
-  btn.disabled = true;
-  try{
-    const files = [];
-    for(let i=0;i<items.length;i++){
-      const it = items[i];
-      btn.innerHTML = items.length > 1 ? `بنجهز ${i+1}/${items.length}…` : "بنجهز الملف…";
-      const res = await fetch(WORKER + it.preview);
-      if(!res.ok) throw new Error("fetch " + res.status);
-      const blob = await res.blob();
-      const type = blob.type || (it.type === "video" ? "video/mp4" : "image/jpeg");
-      files.push(new File([blob], it.name, {type}));
+  const key = items.map(i => i.name).join("|");
+  let files = fileCache.get(key);
+
+  // لسه مجهزناش: نجهز الملفات دلوقتي، والشير يبقى في ضغطة تانية
+  // (سفاري على iOS بيرفض الشير لو جاي بعد انتظار طويل)
+  if(!files){
+    btn.disabled = true;
+    try{
+      files = [];
+      for(let i = 0; i < items.length; i++){
+        btn.innerHTML = items.length > 1 ? `بنجهز ${i+1}/${items.length}…` : "بنجهز الملف…";
+        const res = await fetch(WORKER + items[i].preview);
+        if(!res.ok) throw new Error("fetch " + res.status);
+        const blob = await res.blob();
+        const type = blob.type || (items[i].type === "video" ? "video/mp4" : "image/jpeg");
+        files.push(new File([blob], items[i].name, {type}));
+      }
+      fileCache.set(key, files);
+    }catch(e){
+      btn.innerHTML = "مش عارف أجهز الملف — جرب تنزيل عادي";
+      btn.disabled = false;
+      setTimeout(() => { btn.innerHTML = original; }, 2800);
+      return;
     }
+    btn.disabled = false;
     if(navigator.canShare && navigator.canShare({files})){
+      btn.innerHTML = "الملف جاهز — اضغط تاني للحفظ في الصور";
+      setTimeout(() => { if(!btn.disabled) btn.innerHTML = original; }, 6000);
+      return;
+    }
+    // مفيش شير: ننزل عادي
+    items.forEach((it, i) => setTimeout(() => {
+      const a = document.createElement("a");
+      a.href = WORKER + it.download; a.setAttribute("download", it.name);
+      document.body.appendChild(a); a.click(); a.remove();
+    }, i * 1200));
+    btn.innerHTML = "المشاركة مش متاحة — بننزّل عادي";
+    setTimeout(() => { btn.innerHTML = original; }, 2800);
+    return;
+  }
+
+  // الملفات جاهزة: الشير في نفس الضغطة
+  if(navigator.canShare && navigator.canShare({files})){
+    try{
+      btn.innerHTML = "بيفتح المشاركة…";
       await navigator.share({files});
       btn.innerHTML = "تم ✓";
-    }else{
-      items.forEach((it, i) => setTimeout(() => {
-        const a = document.createElement("a");
-        a.href = WORKER + it.download; a.setAttribute("download", it.name);
-        document.body.appendChild(a); a.click(); a.remove();
-      }, i * 1200));
-      btn.innerHTML = "المشاركة مش متاحة — بننزّل عادي";
+    }catch(e){
+      btn.innerHTML = "المشاركة اتلغت";
     }
-  }catch(e){
-    btn.innerHTML = "المشاركة اتلغت";
-  }finally{
-    setTimeout(() => { btn.disabled = false; btn.innerHTML = original; }, 2600);
+    setTimeout(() => { btn.innerHTML = original; }, 2600);
+  }else{
+    items.forEach((it, i) => setTimeout(() => {
+      const a = document.createElement("a");
+      a.href = WORKER + it.download; a.setAttribute("download", it.name);
+      document.body.appendChild(a); a.click(); a.remove();
+    }, i * 1200));
+    btn.innerHTML = "المشاركة مش متاحة — بننزّل عادي";
+    setTimeout(() => { btn.innerHTML = original; }, 2800);
   }
 }
 
