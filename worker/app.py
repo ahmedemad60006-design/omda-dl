@@ -460,6 +460,11 @@ def x_media_fx(url: str):
         try:
             d = json.loads(raw)
         except Exception:
+            low = raw[:800].lower()
+            if "failed to scan your link" in low or "deleted tweet" in low:
+                return "deleted", None
+            if "private/suspended" in low:
+                return "protected", None
             return "error", None
         if not isinstance(d, dict):
             return "error", None
@@ -525,7 +530,7 @@ def x_extract(url: str):
         raise UserError("مفيش ميديا في التغريدة دي ولا في التغريدة اللي بتقتبسها.")
     if "protected" in statuses:
         raise UserError("الحساب ده محمي (Protected) — مش مسموح أنزّل منه.")
-    if statuses and all(x == "deleted" for x in statuses):
+    if "deleted" in statuses:
         raise UserError("التغريدة مش موجودة أو اتحذفت.")
 
     # احتياطي أخير: yt-dlp
