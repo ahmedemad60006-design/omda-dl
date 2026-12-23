@@ -26,6 +26,7 @@ TTL = 60 * 30  # روابط الملفات صالحة نص ساعة
 UA_CRAWL = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
 UA_DESK = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+UA_API = "omda-dl/1.0 (+https://omda-dl.vercel.app)"  # vxtwitter بيرفض UA بتاع متصفح
 
 ALLOWED_SUFFIXES = (
     "cdninstagram.com", "fbcdn.net", "tiktokcdn.com", "tiktokcdn-us.com", "tiktok.com",
@@ -377,26 +378,18 @@ def fb_extract(url: str):
 
 
 # ---------------------------------------------------------------- x / twitter
-def x_media_fx(url: str):
-    """fxtwitter: بيرجّع صور التغريدة بأكبر مقاس (orig) + كل الفيديوهات."""
-    m = re.search(r"/status/(\d+)", url)
-    if not m:
-        return None
-    tid = m.group(1)
-    raw = http_get(f"https://api.fxtwitter.com/i/status/{tid}", ua=UA_DESK,
-                   headers={"Accept": "application/json"}, timeout=30)
-    d = json.loads(raw)
-    tw = d.get("tweet") if isinstance(d, dict) else None
+def _fx_tweet_media(tw, author_fallback="x"):
+    """ميديا تغريدة واحدة من شكل fxtwitter. بيرجّع (items, has_quote, quote_has_media)."""
+    items = []
     if not isinstance(tw, dict):
-        return None
+        return items, None, False
+    tid = tw.get("id") or "x"
+    author = ((tw.get("author") or {}).get("screen_name")) or author_fallback
     media = tw.get("media") or {}
-    author = (tw.get("author") or {}).get("screen_name") or "x"
-    text = (tw.get("text") or "")[:120]
-    out = []
     for i, ph in enumerate(media.get("photos") or [], 1):
         u = ph.get("url") if isinstance(ph, dict) else None
         if u:
-            out.append(item(u, "image", f"x-{author}-{tid}-{i}", "jpg"))
+            items.append(item(u, "image", f"x-{author}-{tid}-{i}", "jpg"))
     for i, vd in enumerate(media.get("videos") or [], 1):
         if not isinstance(vd, dict):
             continue
@@ -404,33 +397,151 @@ def x_media_fx(url: str):
         best = max(variants, key=lambda v: v.get("bitrate") or 0) if variants else None
         u = (best or {}).get("url") or vd.get("url")
         if u:
-            out.append(item(u, "video", f"x-{author}-{tid}-{i}", "mp4"))
-    if not out:
-        return None
-    return {"platform": "x", "title": text or "تويتر", "items": out}
+            items.append(item(u, "video", f"x-{author}-{tid}-v{i}", "mp4"))
+    for i, gf in enumerate(media.get("gifs") or [], 1):
+        if not isinstance(gf, dict):
+            continue
+        u = gf.get("url")
+        if u:
+            items.append(item(u, "video", f"x-{author}-{tid}-g{i}", "mp4"))
+    quote = tw.get("quote")
+    quote_has = False
+    if isinstance(quote, dict):
+        q_items, _, _ = _fx_tweet_media(quote, author)
+        quote_has = bool(q_items)
+        items.extend(q_items)
+    return items, quote, quote_has
+
+
+def x_media_fx(url: str):
+    """بيجرب fxtwitter ثم vxtwitter ثم syndication. بيرجّع (result, statuses)."""
+    m = re.search(r"/status/(\d+)", url)
+    if not m:
+        return None, ["error"]
+    tid = m.group(1)
+    statuses = []
+
+    def from_fx():
+        try:
+            raw = http_get(f"https://api.fxtwitter.com/i/status/{tid}", ua=UA_DESK,
+                           headers={"Accept": "application/json"}, timeout=25)
+        except urllib.error.HTTPError as he:
+            return "deleted" if he.code == 404 else ("protected" if he.code in (401, 403) else "error"), None
+        except Exception:
+            return "error", None
+        try:
+            d = json.loads(raw)
+        except Exception:
+            return "error", None
+        code = d.get("code")
+        if code == 404:
+            return "deleted", None
+        if code in (401, 403):
+            return "protected", None
+        tw = d.get("tweet")
+        if not isinstance(tw, dict):
+            return "error", None
+        items, quote, quote_has = _fx_tweet_media(tw)
+        if items:
+            text = (tw.get("text") or "")[:120]
+            return "media", {"platform": "x", "title": text or "تويتر", "items": items}
+        if isinstance(quote, dict) and not quote_has:
+            return "quote_no_media", None
+        return "no_media", None
+
+    def from_vx():
+        try:
+            raw = http_get(f"https://api.vxtwitter.com/i/status/{tid}", ua=UA_API,
+                           headers={"Accept": "application/json"}, timeout=25)
+        except urllib.error.HTTPError as he:
+            return "deleted" if he.code == 404 else ("protected" if he.code in (401, 403) else "error"), None
+        except Exception:
+            return "error", None
+        try:
+            d = json.loads(raw)
+        except Exception:
+            return "error", None
+        if not isinstance(d, dict):
+            return "error", None
+        author = d.get("user_screen_name") or "x"
+        items = []
+        for i, ext in enumerate(d.get("media_extended") or [], 1):
+            if not isinstance(ext, dict):
+                continue
+            u = ext.get("url")
+            if not u:
+                continue
+            kind = "video" if ext.get("type") in ("video", "gif") else "image"
+            items.append(item(u, kind, f"x-{author}-{tid}-{i}", "mp4" if kind == "video" else "jpg"))
+        if not items:
+            for i, u in enumerate(d.get("mediaURLs") or [], 1):
+                if isinstance(u, str) and u.startswith("http"):
+                    items.append(item(u, "image", f"x-{author}-{tid}-{i}", "jpg"))
+        if items:
+            return "media", {"platform": "x", "title": (d.get("text") or "تويتر")[:120], "items": items}
+        return "no_media", None
+
+    def from_synd():
+        try:
+            raw = http_get(f"https://cdn.syndication.twimg.com/tweet-result?id={tid}&lang=en&token=a",
+                           ua=UA_DESK, headers={"Referer": "https://x.com/"}, timeout=12)
+            d = json.loads(raw)
+        except Exception:
+            return "error", None
+        if not isinstance(d, dict):
+            return "error", None
+        items = []
+        for i, ph in enumerate(d.get("photos") or [], 1):
+            if isinstance(ph, dict) and ph.get("url"):
+                items.append(item(ph["url"], "image", f"x-{tid}-{i}", "jpg"))
+        mv = d.get("video") if isinstance(d.get("video"), dict) else None
+        if mv and mv.get("variants"):
+            vs = [v for v in mv["variants"] if isinstance(v, dict) and v.get("src")]
+            best = max(vs, key=lambda v: v.get("bitrate") or 0) if vs else None
+            if best:
+                items.append(item(best["src"], "video", f"x-{tid}-v", "mp4"))
+        if items:
+            return "media", {"platform": "x", "title": (d.get("text") or "تويتر")[:120], "items": items}
+        return "no_media", None
+
+    for fn in (from_fx, from_vx, from_synd):
+        st, res = fn()
+        statuses.append(st)
+        if st == "media" and res:
+            return res, statuses
+        if st == "quote_no_media":
+            statuses.append("quote_no_media")
+    return None, statuses
 
 
 def x_extract(url: str):
-    try:
-        res = x_media_fx(url)
-        if res:
-            return res
-    except Exception as e:
-        print("X fx fail", url, e)
+    res, statuses = x_media_fx(url)
+    if res:
+        return res
+
+    if "no_media" in statuses:
+        raise UserError("مفيش ميديا في التغريدة دي (لا صور ولا فيديو).")
+    if "quote_no_media" in statuses:
+        raise UserError("مفيش ميديا في التغريدة دي ولا في التغريدة اللي بتقتبسها.")
+    if "protected" in statuses:
+        raise UserError("الحساب ده محمي (Protected) — مش مسموح أنزّل منه.")
+    if statuses and all(x == "deleted" for x in statuses):
+        raise UserError("التغريدة مش موجودة أو اتحذفت.")
+
+    # احتياطي أخير: yt-dlp
     try:
         info = ytdlp_json(url)
     except YtdlpError as e:
         low = str(e).lower()
-        print("X fail", url, e)
-        if "no video" in low or "no video formats" in low:
-            raise UserError("التغريدة دي مفيهاش صور ولا فيديو أقدر أنزّله.")
-        if "not found" in low or "404" in low or "no status" in low:
+        print("X ytdlp fail", url, e)
+        if "not found" in low or "404" in low:
             raise UserError("التغريدة مش موجودة أو اتحذفت.")
         if "protected" in low or "private" in low or "login" in low or "authorization" in low or "nsfw" in low:
-            raise UserError("التغريدة دي محمية أو محتاجة تسجيل دخول، مش هقدر أجيبها.")
-        raise UserError("X مش راضي يرجّع الملف من اللينك ده. جرب تاني.")
+            raise UserError("الحساب ده محمي أو محتاج تسجيل دخول، مش هقدر أجيبه.")
+        raise UserError("مفيش ميديا في التغريدة دي (لا صور ولا فيديو).")
     except subprocess.TimeoutExpired:
         raise UserError("X اتأخر في الرد. جرب تاني.")
+
     items = []
     entries = info.get("entries") or []
     if isinstance(entries, list) and entries:
@@ -447,7 +558,7 @@ def x_extract(url: str):
             nm = slug(info.get("uploader_id") or info.get("uploader") or "x") + "-" + str(info.get("id") or "x")
             items.append(item(v["url"], "video", nm, v["ext"], v.get("size")))
     if not items:
-        raise UserError("التغريدة دي مفيهاش صور ولا فيديو أقدر أنزّله.")
+        raise UserError("مفيش ميديا في التغريدة دي (لا صور ولا فيديو).")
     return {"platform": "x", "title": (info.get("title") or "فيديو من X")[:120], "items": items}
 
 
