@@ -144,6 +144,16 @@ def item(url: str, kind: str, name: str, ext: str, size=None, thumb=None):
 
 
 # ---------------------------------------------------------------- instagram
+IG_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+
+def ig_media_id(code: str) -> int:
+    n = 0
+    for ch in code:
+        n = n * 64 + IG_ALPHABET.index(ch)
+    return n
+
+
 IG_RE = re.compile(r"instagram\.com/(?:[^/]+/)?(p|reel|reels|tv)/([A-Za-z0-9_-]+)")
 
 
@@ -189,6 +199,22 @@ def ig_extract(code: str, kind: str):
             detail = "embed: no contextJSON"
     except Exception as e:
         detail = f"embed: {e}"
+
+    # ---- fallback 2: oEmbed (بيرجّع أكبر صورة للبوستات العامة)
+    try:
+        u = f"https://api.instagram.com/oembed/?url=https://www.instagram.com/{kind}/{code}/"
+        d = json.loads(http_get(u, ua=UA_DESK))
+        thumb = d.get("thumbnail_url")
+        if thumb:
+            author = (d.get("author_name") or "").strip()
+            title = (d.get("title") or "").strip()
+            name = slug(author) + "-" + code
+            return {"platform": "instagram", "title": (title[:120] or f"@{author}"),
+                    "author": author,
+                    "items": [item(thumb, "image", name, "jpg")]}
+        detail += " | oembed: no image"
+    except Exception as e:
+        detail += f" | oembed: {str(e)[:60]}"
 
     # ---- fallback: yt-dlp (بيشتغل من IP السيرفر لبعض البوستات العامة)
     try:
