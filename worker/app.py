@@ -561,6 +561,22 @@ async def debug(request: Request):
             except urllib.error.HTTPError as he:
                 return {"loc": (he.headers.get("Location") or "")[:120]}
 
+        def s_ddi():
+            for host in ("ddinstagram.com", "kkinstagram.com"):
+                st, b = probe(f"https://www.{host}/{kind}/{code}/", UA_DESK)
+                if st == 200 and len(b) > 1000:
+                    return {"host": host, "status": st, "len": len(b),
+                            "ogimg": b.count('property="og:image"'), "ogvid": b.count('property="og:video"'),
+                            "head": b[:120]}
+            return {"host": None}
+
+        def s_jina():
+            st, b = probe(f"https://r.jina.ai/https://www.instagram.com/{kind}/{code}/embed/captioned/",
+                          UA_DESK, {"x-return-format": "html"})
+            return {"status": st, "len": len(b), "ctx": "contextJSON" in b, "head": b[:120]}
+
+        rec("ig_ddinstagram", s_ddi)
+        rec("ig_jina", s_jina)
         rec("ig_embed_googlebot", s_embed_bot)
         rec("ig_embed_desktop", s_embed_desk)
         rec("ig_a1", s_a1)
@@ -590,6 +606,21 @@ async def debug(request: Request):
             return {"video": bool(pick_video(info)), "thumbs": len(info.get("thumbnails") or []),
                     "ext": info.get("ext")}
 
+        def s_fx():
+            st, b = probe(f"https://api.fxtwitter.com/i/status/{tid}", UA_DESK, {"Accept": "application/json"})
+            ok = b.strip().startswith("{")
+            media = {}
+            if ok:
+                try:
+                    d = json.loads(b)
+                    m = ((d.get("tweet") or {}).get("media") or {})
+                    media = {"photos": len(m.get("photos") or []), "videos": len(m.get("videos") or []),
+                             "all": len(m.get("all") or [])}
+                except Exception:
+                    media = {"parse": "fail"}
+            return {"status": st, "len": len(b), "json": ok, "media": media, "head": b[:100]}
+
+        rec("x_fxtwitter", s_fx)
         rec("x_syndication", s_synd)
         rec("x_page_googlebot", s_page_bot)
         rec("x_page_desktop", s_page_desk)
