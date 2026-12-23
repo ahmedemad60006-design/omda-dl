@@ -200,6 +200,26 @@ def ig_extract(code: str, kind: str):
     except Exception as e:
         detail = f"embed: {e}"
 
+    # ---- fallback: media/?size=l (أكبر نسخة من صورة البوست — بيرجّع redirect للـCDN)
+    try:
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+        op = urllib.request.build_opener(NoRedirect)
+        rq = urllib.request.Request(f"https://www.instagram.com/{kind}/{code}/media/?size=l",
+                                    headers={"User-Agent": UA_DESK})
+        try:
+            op.open(rq, timeout=20)
+            loc = None
+        except urllib.error.HTTPError as he:
+            loc = he.headers.get("Location")
+        if loc and ("cdninstagram" in loc or "fbcdn" in loc):
+            return {"platform": "instagram", "title": "صورة إنستجرام",
+                    "items": [item(loc, "image", "instagram-" + code, "jpg")]}
+        detail += " | media: no redirect"
+    except Exception as e:
+        detail += f" | media: {str(e)[:60]}"
+
     # ---- fallback 2: oEmbed (بيرجّع أكبر صورة للبوستات العامة)
     try:
         u = f"https://api.instagram.com/oembed/?url=https://www.instagram.com/{kind}/{code}/"
