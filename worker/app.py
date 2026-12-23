@@ -1,6 +1,6 @@
 """عمدة — سيرفر تنزيل الملفات من اللينكات.
 
-POST /api/resolve  {url} -> {ok, platform, title, items:[{type,name,ext,size,preview,download}]}
+POST /api/resolve  {url} -> {ok, platform, title, items:[{type,name,ext,size,preview,download,direct}]}
 GET  /api/file?t=<token>&dl=1  -> streams the file (signed, expires)
 GET  /health
 """
@@ -12,12 +12,13 @@ import os
 import re
 import subprocess
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 SECRET = (os.environ.get("APP_SECRET") or base64.urlsafe_b64encode(os.urandom(32)).decode()).encode()
 TTL = 60 * 30  # روابط الملفات صالحة نص ساعة
@@ -29,8 +30,11 @@ UA_DESK = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 ALLOWED_SUFFIXES = (
     "cdninstagram.com", "fbcdn.net", "tiktokcdn.com", "tiktokcdn-us.com", "tiktok.com",
     "twimg.com", "video.twimg.com", "snapchat.com", "sc-cdn.net", "snap.com",
-    "googlevideo.com", "ytimg.com", "sndcdn.com", "cdninstagram.net",
+    "googlevideo.com", "ytimg.com", "sndcdn.com", "cdninstagram.net", "tiktokv.com",
 )
+
+MSG_GENERIC = "حصلت مشكلة وأنا بجيب الملف من اللينك ده. جرب تاني أو جرب لينك تاني."
+MSG_NO_FILE = "مفيش ملف أقدر أنزّله من اللينك ده."
 
 app = FastAPI(title="omda-downloader")
 app.add_middleware(
@@ -39,6 +43,14 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+class UserError(Exception):
+    """رسالة عربية بتوصل للمستخدم زي ما هي."""
+
+
+class YtdlpError(Exception):
+    """فشل yt-dlp — الرسالة إنجليزية للوج بس."""
 
 
 # ---------------------------------------------------------------- helpers
@@ -88,17 +100,29 @@ def ytdlp_json(url: str, timeout: int = 75) -> dict:
            "--retries", "2", url]
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     out = (p.stdout or "").strip()
-    if not out:
-        raise RuntimeError((p.stderr or "yt-dlp failed").strip().splitlines()[-1][:200])
-    return json.loads(out)
+    if out in ("", "null", "None"):
+        err = (p.stderr or "")
+        lines = [l.strip() for l in err.splitlines() if l.strip().startswith("ERROR")]
+        raise YtdlpError(lines[-1] if lines else "yt-dlp returned nothing")
+    try:
+        data = json.loads(out)
+    except Exception:
+        raise YtdlpError("yt-dlp output is not json")
+    if not isinstance(data, dict):
+        raise YtdlpError("yt-dlp output is not an object")
+    return data
 
 
-def pick_video(info: dict):
-    """أفضل ملف mp4 مباشر (مش HLS) بجودة لحد 1080."""
+def pick_video(info):
+    """أعلى جودة mp4 مباشرة (مش HLS)، من غير أي سقف على الجودة."""
+    if not isinstance(info, dict):
+        return None
     best, best_score = None, -1
-    for f in info.get("formats") or []:
+    for f in (info.get("formats") or []):
+        if not isinstance(f, dict):
+            continue
         u = f.get("url") or ""
-        if not u.startswith("http"):
+        if not isinstance(u, str) or not u.startswith("http"):
             continue
         if str(f.get("protocol") or "https").startswith("m3u8"):
             continue
@@ -109,20 +133,37 @@ def pick_video(info: dict):
         h = f.get("height") or 0
         if not h and f.get("vcodec") in (None, ""):
             continue
-        # أعلى جودة متاحة، من غير أي سقف
         score = h + (60 if f.get("acodec") not in (None, "none") else 0) + (10 if f.get("ext") == "mp4" else 0)
         if score > best_score:
             best_score, best = score, f
     if best:
         return {"url": best["url"], "ext": best.get("ext") or "mp4",
                 "size": best.get("filesize") or best.get("filesize_approx")}
-    if (info.get("url") or "").startswith("http"):
-        return {"url": info["url"], "ext": info.get("ext") or "mp4", "size": info.get("filesize")}
+    u = info.get("url")
+    if isinstance(u, str) and u.startswith("http"):
+        return {"url": u, "ext": info.get("ext") or "mp4", "size": info.get("filesize")}
     return None
 
 
+def pick_image(info):
+    """أكبر صورة من بيانات yt-dlp (لو اللينك صور بس)."""
+    if not isinstance(info, dict):
+        return None
+    best, best_area = None, -1
+    for t in (info.get("thumbnails") or []):
+        if not isinstance(t, dict):
+            continue
+        u = t.get("url")
+        if not isinstance(u, str) or not u.startswith("http"):
+            continue
+        area = (t.get("width") or 0) * (t.get("height") or 0)
+        if area >= best_area:
+            best_area, best = area, u
+    return best
+
+
 def slug(text: str, fallback: str = "file") -> str:
-    text = re.sub(r"[^\w\u0600-\u06FF\- ]+", "", text or "").strip()
+    text = re.sub(r"[^\w\u0600-\u06FF\- ]+", "", str(text or "")).strip()
     text = re.sub(r"\s+", "-", text)
     return (text[:40] or fallback).strip("-")
 
@@ -158,16 +199,18 @@ IG_RE = re.compile(r"instagram\.com/(?:[^/]+/)?(p|reel|reels|tv)/([A-Za-z0-9_-]+
 
 
 def ig_extract(code: str, kind: str):
-    """مسار الـ embed الأول (أسرع وأدق)، ولو إنستجرام رفض من IP السيرفر نروح لـ yt-dlp."""
-    url = f"https://www.instagram.com/{'reel' if kind in ('reel', 'reels') else kind}/{code}/embed/captioned/"
-    detail = ""
+    """embed → media?size=l (صور) → yt-dlp (فيديو). أي فشل بيرجع رسالة عربية."""
+    page = "p" if kind in ("p", "tv") else "reel"
+    notes = []
+
+    # 1) صفحة الـembed
     try:
-        html = http_get(url)
+        html = http_get(f"https://www.instagram.com/{page}/{code}/embed/captioned/")
         m = re.search(r'"contextJSON":"((?:[^"\\]|\\.)*)"', html)
         if m:
             data = json.loads(json.loads('"' + m.group(1) + '"'))
             sm = (data.get("gql_data") or {}).get("shortcode_media")
-            if sm:
+            if isinstance(sm, dict):
                 author = (sm.get("owner") or {}).get("username") or ""
                 cap = ""
                 try:
@@ -175,85 +218,72 @@ def ig_extract(code: str, kind: str):
                 except Exception:
                     pass
                 base = slug(author) + "-" + code
-                items = []
+                out = []
 
                 def add(node, idx=None):
-                    suffix = f"-{idx}" if idx else ""
-                    nm = f"{base}{suffix}"
+                    if not isinstance(node, dict):
+                        return
+                    nm = f"{base}-{idx}" if idx else base
                     if node.get("is_video") and node.get("video_url"):
-                        items.append(item(node["video_url"], "video", nm, "mp4", thumb=node.get("display_url")))
+                        out.append(item(node["video_url"], "video", nm, "mp4", thumb=node.get("display_url")))
                     elif node.get("display_url"):
-                        items.append(item(node["display_url"], "image", nm, "jpg"))
+                        out.append(item(node["display_url"], "image", nm, "jpg"))
 
                 side = sm.get("edge_sidecar_to_children")
-                if side and side.get("edges"):
+                if isinstance(side, dict) and side.get("edges"):
                     for i, e in enumerate(side["edges"], 1):
-                        add(e["node"], i)
+                        if isinstance(e, dict):
+                            add(e.get("node"), i)
                 else:
                     add(sm)
-                if items:
-                    return {"platform": "instagram", "title": (cap[:120] if cap else f"@{author}"),
-                            "author": author, "items": items}
-                detail = "embed: no media"
-        else:
-            detail = "embed: no contextJSON"
+                if out:
+                    return {"platform": "instagram", "title": (cap[:120] or f"@{author}"),
+                            "author": author, "items": out}
+        notes.append("embed empty")
     except Exception as e:
-        detail = f"embed: {e}"
+        notes.append(f"embed {e}")
 
-    # ---- fallback: media/?size=l (أكبر نسخة من صورة البوست — بيرجّع redirect للـCDN)
+    # 2) أكبر نسخة من صورة البوست (redirect على CDN)
     try:
         class NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, headers, newurl):
+            def redirect_request(self, req, fp, code_, msg, headers, newurl):
                 return None
+
         op = urllib.request.build_opener(NoRedirect)
-        rq = urllib.request.Request(f"https://www.instagram.com/{kind}/{code}/media/?size=l",
+        rq = urllib.request.Request(f"https://www.instagram.com/{page}/{code}/media/?size=l",
                                     headers={"User-Agent": UA_DESK})
+        loc = None
         try:
             op.open(rq, timeout=20)
-            loc = None
         except urllib.error.HTTPError as he:
             loc = he.headers.get("Location")
         if loc and ("cdninstagram" in loc or "fbcdn" in loc):
             return {"platform": "instagram", "title": "صورة إنستجرام",
                     "items": [item(loc, "image", "instagram-" + code, "jpg")]}
-        detail += " | media: no redirect"
+        notes.append("media no redirect")
     except Exception as e:
-        detail += f" | media: {str(e)[:60]}"
+        notes.append(f"media {e}")
 
-    # ---- fallback 2: oEmbed (بيرجّع أكبر صورة للبوستات العامة)
+    # 3) yt-dlp للفيديو
     try:
-        u = f"https://api.instagram.com/oembed/?url=https://www.instagram.com/{kind}/{code}/"
-        d = json.loads(http_get(u, ua=UA_DESK))
-        thumb = d.get("thumbnail_url")
-        if thumb:
-            author = (d.get("author_name") or "").strip()
-            title = (d.get("title") or "").strip()
-            name = slug(author) + "-" + code
-            return {"platform": "instagram", "title": (title[:120] or f"@{author}"),
-                    "author": author,
-                    "items": [item(thumb, "image", name, "jpg")]}
-        detail += " | oembed: no image"
-    except Exception as e:
-        detail += f" | oembed: {str(e)[:60]}"
-
-    # ---- fallback: yt-dlp (بيشتغل من IP السيرفر لبعض البوستات العامة)
-    try:
-        info = ytdlp_json(url.replace("/embed/captioned/", "/"))
+        info = ytdlp_json(f"https://www.instagram.com/{page}/{code}/")
         v = pick_video(info)
         if v:
-            name = slug(info.get("uploader_id") or "instagram") + "-" + code
+            name = slug(info.get("uploader_id") or info.get("uploader") or "instagram") + "-" + code
             return {"platform": "instagram", "title": (info.get("title") or "ريل إنستجرام")[:120],
                     "items": [item(v["url"], "video", name, v["ext"], v.get("size"))]}
-        thumbs = [t for t in (info.get("thumbnails") or []) if t.get("url")]
-        if thumbs:
+        img = pick_image(info)
+        if img:
             name = slug(info.get("uploader_id") or "instagram") + "-" + code
             return {"platform": "instagram", "title": (info.get("title") or "صورة إنستجرام")[:120],
-                    "items": [item(thumbs[-1]["url"], "image", name, "jpg")]}
-        detail += " | yt-dlp: no media"
+                    "items": [item(img, "image", name, "jpg")]}
+        notes.append("yt-dlp no media")
     except Exception as e:
-        detail += f" | yt-dlp: {str(e)[:100]}"
+        notes.append(f"yt-dlp {e}")
 
-    raise RuntimeError("إنستجرام مش راجع الملف ده (يمكن الحساب خاص أو البوست مش عام). " + detail[:160])
+    print("IG fail", code, " | ".join(notes))
+    raise UserError("مش قادر أجيب الملف ده من إنستجرام. لو البوست صور بس (من غير فيديو) "
+                    "ممكن ميجيبش من السيرفر — جرب لينك تاني أو نزّله من التطبيق.")
 
 
 # ---------------------------------------------------------------- facebook
@@ -271,7 +301,7 @@ def fb_extract(url: str):
         except Exception:
             target = url
     vid = fb_video_id(target)
-    errors = []
+    notes = []
     if vid:
         try:
             plug = ("https://www.facebook.com/plugins/video.php?show_text=false&href="
@@ -279,16 +309,16 @@ def fb_extract(url: str):
             html = http_get(plug)
             hd = re.search(r'"hd_src":"(.*?)"', html)
             sd = re.search(r'"sd_src":"(.*?)"', html)
-            src = (hd or sd)
+            src = hd or sd
             if src:
                 link = json.loads('"' + src.group(1) + '"')
                 t = re.search(r'"title":"(.*?)"', html)
                 title = json.loads('"' + t.group(1) + '"') if t else "فيديو فيسبوك"
                 return {"platform": "facebook", "title": title[:120],
                         "items": [item(link, "video", f"facebook-{vid}", "mp4")]}
-            errors.append("embed: no src")
+            notes.append("embed no src")
         except Exception as e:
-            errors.append(f"embed: {e}")
+            notes.append(f"embed {e}")
     try:
         info = ytdlp_json(target)
         v = pick_video(info)
@@ -296,82 +326,115 @@ def fb_extract(url: str):
             vid2 = info.get("id") or vid or str(int(time.time()))
             return {"platform": "facebook", "title": (info.get("title") or "فيديو فيسبوك")[:120],
                     "items": [item(v["url"], "video", f"facebook-{vid2}", v["ext"], v.get("size"))]}
-        errors.append("yt-dlp: no direct mp4")
+        img = pick_image(info)
+        if img:
+            return {"platform": "facebook", "title": "صورة فيسبوك",
+                    "items": [item(img, "image", f"facebook-{vid or 'photo'}", "jpg")]}
+        notes.append("yt-dlp no media")
     except Exception as e:
-        errors.append(f"yt-dlp: {e}")
-    raise RuntimeError("فيسبوك مارجعش ملف للينك ده. " + " | ".join(errors)[:200])
+        notes.append(f"yt-dlp {e}")
+    print("FB fail", url, " | ".join(notes))
+    raise UserError("مش قادر أجيب الملف من فيسبوك. اتأكد إن البوست عام (Public) وجرب تاني.")
 
 
 # ---------------------------------------------------------------- x / twitter
 def x_extract(url: str):
-    info = ytdlp_json(url)
-    v = pick_video(info)
-    if not v:
-        raise RuntimeError("التغريدة دي مفيهاش فيديو أو الصور مش متاحة.")
-    tid = info.get("id") or "x"
-    name = slug(info.get("uploader_id") or "x") + "-" + str(tid)
-    return {"platform": "x", "title": (info.get("title") or "فيديو من X")[:120],
-            "items": [item(v["url"], "video", name, v["ext"], v.get("size"))]}
+    try:
+        info = ytdlp_json(url)
+    except YtdlpError as e:
+        low = str(e).lower()
+        print("X fail", url, e)
+        if "no video" in low:
+            raise UserError("التغريدة دي مفيهاش فيديو — البرنامج بينزّل الفيديو من X (الصور لوحدها مش مدعومة).")
+        if "not found" in low or "404" in low or "no status" in low:
+            raise UserError("التغريدة مش موجودة أو اتحذفت.")
+        if "protected" in low or "private" in low or "login" in low or "authorization" in low or "nsfw" in low:
+            raise UserError("التغريدة دي محمية أو محتاجة تسجيل دخول، مش هقدر أجيبها.")
+        raise UserError("X مش راضي يرجّع الفيديو من اللينك ده. جرب تاني أو جرب لينك تاني.")
+    except subprocess.TimeoutExpired:
+        raise UserError("X اتأخر في الرد. جرب تاني.")
+
+    items = []
+    entries = info.get("entries") or []
+    if isinstance(entries, list) and entries:
+        for i, e in enumerate(entries, 1):
+            if not isinstance(e, dict):
+                continue
+            v = pick_video(e)
+            if v:
+                nm = slug(e.get("uploader_id") or "x") + "-" + str(e.get("id") or i)
+                items.append(item(v["url"], "video", nm, v["ext"], v.get("size")))
+    else:
+        v = pick_video(info)
+        if v:
+            nm = slug(info.get("uploader_id") or info.get("uploader") or "x") + "-" + str(info.get("id") or "x")
+            items.append(item(v["url"], "video", nm, v["ext"], v.get("size")))
+
+    if not items:
+        raise UserError("التغريدة دي مفيهاش فيديو — البرنامج بينزّل الفيديو من X (الصور لوحدها مش مدعومة).")
+    return {"platform": "x", "title": (info.get("title") or "فيديو من X")[:120], "items": items}
 
 
 # ---------------------------------------------------------------- tiktok
 def tt_extract(url: str):
-    errors = []
+    notes = []
     try:
         api = "https://www.tikwm.com/api/?hd=1&url=" + urllib.parse.quote(url, safe="")
-        raw = http_get(api, ua=UA_DESK, timeout=25)
-        d = json.loads(raw)
-        if d.get("code") == 0 and d.get("data"):
-            data = d["data"]
+        d = json.loads(http_get(api, ua=UA_DESK, timeout=25))
+        data = d.get("data") if isinstance(d, dict) else None
+        if isinstance(data, dict):
             link = data.get("hdplay") or data.get("play")
             if link:
                 vid = data.get("id") or "tt"
-                title = (data.get("title") or "فيديو تيك توك")[:120]
-                return {"platform": "tiktok", "title": title,
+                return {"platform": "tiktok", "title": (data.get("title") or "فيديو تيك توك")[:120],
                         "items": [item(link, "video", f"tiktok-{vid}", "mp4",
                                        size=data.get("hd_size") or data.get("size"),
                                        thumb=data.get("cover"))]}
-        errors.append("tikwm: " + str(d.get("msg"))[:80])
+        notes.append("tikwm empty")
     except Exception as e:
-        errors.append(f"tikwm: {e}")
+        notes.append(f"tikwm {e}")
     try:
         info = ytdlp_json(url)
         v = pick_video(info)
         if v:
             return {"platform": "tiktok", "title": (info.get("title") or "فيديو تيك توك")[:120],
                     "items": [item(v["url"], "video", f"tiktok-{info.get('id', 'tt')}", v["ext"], v.get("size"))]}
-        errors.append("yt-dlp: no direct mp4")
+        notes.append("yt-dlp no media")
     except Exception as e:
-        errors.append(f"yt-dlp: {e}")
-    raise RuntimeError("تيك توك مش مضمون ومجابش الملف دلوقتي. " + " | ".join(errors)[:160])
+        notes.append(f"yt-dlp {e}")
+    print("TT fail", url, " | ".join(notes))
+    raise UserError("تيك توك مش مضمون ومجابش الملف دلوقتي. جرب تاني بعد شوية.")
 
 
 # ---------------------------------------------------------------- snapchat
 def snap_extract(url: str):
     try:
-        info = ytdlp_json(url) or {}
+        info = ytdlp_json(url)
         v = pick_video(info)
         if v:
-            sid = info.get("id") or "snap"
             return {"platform": "snapchat", "title": (info.get("title") or "فيديو سناب")[:120],
-                    "items": [item(v["url"], "video", f"snap-{sid}", v["ext"], v.get("size"))]}
+                    "items": [item(v["url"], "video", f"snap-{info.get('id', 'snap')}", v["ext"], v.get("size"))]}
     except Exception as e:
-        raise RuntimeError("سناب شات بيرفض الطلب من السيرفر (Spotlight بس، ومش مضمون). " + str(e)[:100])
-    raise RuntimeError("سناب شات: مفيش ملف مباشر في اللينك ده (Spotlight بس، ومش مضمون).")
+        print("SNAP fail", url, e)
+    raise UserError("سناب شات مش مدعوم من السيرفر (Spotlight بس وبيرفض الطلبات).")
 
 
 # ---------------------------------------------------------------- generic
 def generic_extract(url: str):
-    info = ytdlp_json(url)
+    try:
+        info = ytdlp_json(url)
+    except YtdlpError as e:
+        print("GEN fail", url, e)
+        raise UserError("مش عارف أطلع ملف من اللينك ده.")
     v = pick_video(info)
     if v:
         return {"platform": "generic", "title": (info.get("title") or "ملف")[:120],
                 "items": [item(v["url"], "video", slug(info.get("title") or "file"), v["ext"], v.get("size"))]}
-    thumbs = info.get("thumbnails") or []
-    if thumbs:
+    img = pick_image(info)
+    if img:
         return {"platform": "generic", "title": (info.get("title") or "صورة")[:120],
-                "items": [item(thumbs[-1]["url"], "image", slug(info.get("title") or "image"), "jpg")]}
-    raise RuntimeError("مش عارف أطلع ملف من اللينك ده.")
+                "items": [item(img, "image", slug(info.get("title") or "image"), "jpg")]}
+    raise UserError("مش عارف أطلع ملف من اللينك ده.")
 
 
 # ---------------------------------------------------------------- routes
@@ -386,7 +449,7 @@ async def resolve(request: Request):
         body = await request.json()
     except Exception:
         return JSONResponse({"ok": False, "error": "ابعت اللينك في json."}, status_code=400)
-    url = (body.get("url") or "").strip()
+    url = (str(body.get("url") or "")).strip() if isinstance(body, dict) else ""
     if not url:
         return JSONResponse({"ok": False, "error": "مفيش لينك."}, status_code=400)
     if not url.startswith("http"):
@@ -400,7 +463,7 @@ async def resolve(request: Request):
         if "instagram.com" in low:
             m = IG_RE.search(url)
             if not m:
-                raise RuntimeError("لينك إنستجرام مش مفهوم. انسخ اللينك من زرار المشاركة.")
+                raise UserError("لينك إنستجرام مش مفهوم. انسخ اللينك من زرار المشاركة.")
             res = ig_extract(m.group(2), m.group(1))
         elif "facebook.com" in low or "fb.watch" in low or "fb.me" in low:
             res = fb_extract(url)
@@ -412,12 +475,17 @@ async def resolve(request: Request):
             res = snap_extract(url)
         else:
             res = generic_extract(url)
+        if not res.get("items"):
+            raise UserError(MSG_NO_FILE)
         res["ok"] = True
         return res
+    except UserError as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=200)
     except subprocess.TimeoutExpired:
         return JSONResponse({"ok": False, "error": "الموقع اتأخر في الرد. جرب تاني."}, status_code=200)
     except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)[:300]}, status_code=200)
+        print("UNEXPECTED", url, repr(e))
+        return JSONResponse({"ok": False, "error": MSG_GENERIC}, status_code=200)
 
 
 @app.get("/api/file")
@@ -425,14 +493,13 @@ def file_proxy(t: str, dl: int = 0):
     payload = unsign(t)
     if not payload:
         return JSONResponse({"ok": False, "error": "اللينك انتهت صلاحيته. اطلب الملف تاني."}, status_code=403)
-    src = payload["u"]
+    src = payload.get("u") or ""
     name = payload.get("n") or "file"
     if not host_ok(src):
         return JSONResponse({"ok": False, "error": "مصدر غير مسموح."}, status_code=400)
     up = None
     last_err = None
-    referers = [None, "https://www.instagram.com/", "https://x.com/", "https://www.facebook.com/"]
-    for ref in referers:
+    for ref in (None, "https://www.instagram.com/", "https://x.com/", "https://www.facebook.com/"):
         headers = {"User-Agent": UA_DESK}
         if ref:
             headers["Referer"] = ref
@@ -443,16 +510,11 @@ def file_proxy(t: str, dl: int = 0):
             last_err = e
             up = None
     if up is None:
-        return JSONResponse({"ok": False, "error": f"الملف مش راضي ينزل: {str(last_err)[:120]}"}, status_code=502)
+        print("FILE fail", src[:80], last_err)
+        return JSONResponse({"ok": False, "error": "الملف مش راضي ينزل دلوقتي. جرب تاني."}, status_code=502)
     ctype = up.headers.get("Content-Type") or ("video/mp4" if name.endswith(".mp4") else "image/jpeg")
-    headers = {
-        "Content-Type": ctype,
-        "Cache-Control": "no-store",
-    }
-    if dl:
-        headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{urllib.parse.quote(name)}"
-    else:
-        headers["Content-Disposition"] = f"inline; filename*=UTF-8''{urllib.parse.quote(name)}"
+    headers = {"Content-Type": ctype, "Cache-Control": "no-store",
+               "Content-Disposition": f"{'attachment' if dl else 'inline'}; filename*=UTF-8''{urllib.parse.quote(name)}"}
     length = up.headers.get("Content-Length")
     if length:
         headers["Content-Length"] = length
