@@ -1,0 +1,14 @@
+{
+  "name": "عمدة — تنزيل",
+  "short_name": "عمدة",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#08070A",
+  "theme_color": "#08070A",
+  "dir": "rtl",
+  "lang": "ar",
+  "icons": [
+    {"src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+    {"src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"}
+  ]
+}
