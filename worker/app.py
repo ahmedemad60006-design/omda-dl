@@ -195,55 +195,77 @@ def ig_media_id(code: str) -> int:
     return n
 
 
+def ig_items_from_context(html, code, kind):
+    m = re.search(r'"contextJSON":"((?:[^"\\]|\\.)*)"', html)
+    if not m:
+        return None
+    try:
+        data = json.loads(json.loads('"' + m.group(1) + '"'))
+    except Exception:
+        return None
+    sm = (data.get("gql_data") or {}).get("shortcode_media")
+    if not isinstance(sm, dict):
+        return None
+    author = (sm.get("owner") or {}).get("username") or ""
+    cap = ""
+    try:
+        cap = sm["edge_media_to_caption"]["edges"][0]["node"]["text"]
+    except Exception:
+        pass
+    base = slug(author) + "-" + code
+    out = []
+
+    def add(node, idx=None):
+        if not isinstance(node, dict):
+            return
+        nm = f"{base}-{idx}" if idx else base
+        if node.get("is_video") and node.get("video_url"):
+            out.append(item(node["video_url"], "video", nm, "mp4", thumb=node.get("display_url")))
+        elif node.get("display_url"):
+            out.append(item(node["display_url"], "image", nm, "jpg"))
+
+    side = sm.get("edge_sidecar_to_children")
+    if isinstance(side, dict) and side.get("edges"):
+        for i, e in enumerate(side["edges"], 1):
+            if isinstance(e, dict):
+                add(e.get("node"), i)
+    else:
+        add(sm)
+    if not out:
+        return None
+    return {"platform": "instagram", "title": (cap[:120] or f"@{author}"), "author": author, "items": out}
+
+
 IG_RE = re.compile(r"instagram\.com/(?:[^/]+/)?(p|reel|reels|tv)/([A-Za-z0-9_-]+)")
 
 
 def ig_extract(code: str, kind: str):
-    """embed → media?size=l (صور) → yt-dlp (فيديو). أي فشل بيرجع رسالة عربية."""
+    """embed مباشر → embed عبر r.jina.ai (بيتخطى حجب الـIP) → media?size=l → yt-dlp."""
     page = "p" if kind in ("p", "tv") else "reel"
     notes = []
 
-    # 1) صفحة الـembed
+    # 1) embed مباشر
     try:
         html = http_get(f"https://www.instagram.com/{page}/{code}/embed/captioned/")
-        m = re.search(r'"contextJSON":"((?:[^"\\]|\\.)*)"', html)
-        if m:
-            data = json.loads(json.loads('"' + m.group(1) + '"'))
-            sm = (data.get("gql_data") or {}).get("shortcode_media")
-            if isinstance(sm, dict):
-                author = (sm.get("owner") or {}).get("username") or ""
-                cap = ""
-                try:
-                    cap = sm["edge_media_to_caption"]["edges"][0]["node"]["text"]
-                except Exception:
-                    pass
-                base = slug(author) + "-" + code
-                out = []
-
-                def add(node, idx=None):
-                    if not isinstance(node, dict):
-                        return
-                    nm = f"{base}-{idx}" if idx else base
-                    if node.get("is_video") and node.get("video_url"):
-                        out.append(item(node["video_url"], "video", nm, "mp4", thumb=node.get("display_url")))
-                    elif node.get("display_url"):
-                        out.append(item(node["display_url"], "image", nm, "jpg"))
-
-                side = sm.get("edge_sidecar_to_children")
-                if isinstance(side, dict) and side.get("edges"):
-                    for i, e in enumerate(side["edges"], 1):
-                        if isinstance(e, dict):
-                            add(e.get("node"), i)
-                else:
-                    add(sm)
-                if out:
-                    return {"platform": "instagram", "title": (cap[:120] or f"@{author}"),
-                            "author": author, "items": out}
+        res = ig_items_from_context(html, code, page)
+        if res:
+            return res
         notes.append("embed empty")
     except Exception as e:
         notes.append(f"embed {e}")
 
-    # 2) أكبر نسخة من صورة البوست (redirect على CDN)
+    # 2) embed عبر r.jina.ai — بيقرا الصفحة من IP تاني فبيتخطى الحجب
+    try:
+        html = http_get(f"https://r.jina.ai/https://www.instagram.com/{page}/{code}/embed/captioned/",
+                        ua=UA_DESK, headers={"x-return-format": "html"}, timeout=45)
+        res = ig_items_from_context(html, code, page)
+        if res:
+            return res
+        notes.append("jina empty")
+    except Exception as e:
+        notes.append(f"jina {e}")
+
+    # 3) أكبر نسخة من صورة البوست
     try:
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code_, msg, headers, newurl):
@@ -264,7 +286,7 @@ def ig_extract(code: str, kind: str):
     except Exception as e:
         notes.append(f"media {e}")
 
-    # 3) yt-dlp للفيديو
+    # 4) yt-dlp
     try:
         info = ytdlp_json(f"https://www.instagram.com/{page}/{code}/")
         v = pick_video(info)
@@ -282,8 +304,7 @@ def ig_extract(code: str, kind: str):
         notes.append(f"yt-dlp {e}")
 
     print("IG fail", code, " | ".join(notes))
-    raise UserError("مش قادر أجيب الملف ده من إنستجرام. لو البوست صور بس (من غير فيديو) "
-                    "ممكن ميجيبش من السيرفر — جرب لينك تاني أو نزّله من التطبيق.")
+    raise UserError("مش قادر أجيب الملف ده من إنستجرام. اتأكد إن البوست عام (Public) وجرب تاني.")
 
 
 # ---------------------------------------------------------------- facebook
@@ -333,27 +354,83 @@ def fb_extract(url: str):
         notes.append("yt-dlp no media")
     except Exception as e:
         notes.append(f"yt-dlp {e}")
+    # آخر حل: قراءة البوست عبر r.jina.ai وسحب صور الـCDN
+    try:
+        body = http_get("https://r.jina.ai/" + url, ua=UA_DESK, headers={"x-return-format": "html"}, timeout=45)
+        urls = re.findall(r"https://scontent[^\s\"')]+?\.(?:jpg|jpeg|png)", body)
+        seen, picks = set(), []
+        for u in urls:
+            u = u.replace("\\u0026", "&").replace("&amp;", "&")
+            base = u.split("?")[0]
+            if base in seen:
+                continue
+            seen.add(base)
+            picks.append(u)
+        if picks:
+            return {"platform": "facebook", "title": "صور فيسبوك",
+                    "items": [item(u, "image", f"facebook-{i}", "jpg") for i, u in enumerate(picks[:10], 1)]}
+        notes.append("jina no images")
+    except Exception as e:
+        notes.append(f"jina {e}")
     print("FB fail", url, " | ".join(notes))
     raise UserError("مش قادر أجيب الملف من فيسبوك. اتأكد إن البوست عام (Public) وجرب تاني.")
 
 
 # ---------------------------------------------------------------- x / twitter
+def x_media_fx(url: str):
+    """fxtwitter: بيرجّع صور التغريدة بأكبر مقاس (orig) + كل الفيديوهات."""
+    m = re.search(r"/status/(\d+)", url)
+    if not m:
+        return None
+    tid = m.group(1)
+    raw = http_get(f"https://api.fxtwitter.com/i/status/{tid}", ua=UA_DESK,
+                   headers={"Accept": "application/json"}, timeout=30)
+    d = json.loads(raw)
+    tw = d.get("tweet") if isinstance(d, dict) else None
+    if not isinstance(tw, dict):
+        return None
+    media = tw.get("media") or {}
+    author = (tw.get("author") or {}).get("screen_name") or "x"
+    text = (tw.get("text") or "")[:120]
+    out = []
+    for i, ph in enumerate(media.get("photos") or [], 1):
+        u = ph.get("url") if isinstance(ph, dict) else None
+        if u:
+            out.append(item(u, "image", f"x-{author}-{tid}-{i}", "jpg"))
+    for i, vd in enumerate(media.get("videos") or [], 1):
+        if not isinstance(vd, dict):
+            continue
+        variants = [v for v in (vd.get("variants") or []) if isinstance(v, dict) and v.get("url")]
+        best = max(variants, key=lambda v: v.get("bitrate") or 0) if variants else None
+        u = (best or {}).get("url") or vd.get("url")
+        if u:
+            out.append(item(u, "video", f"x-{author}-{tid}-{i}", "mp4"))
+    if not out:
+        return None
+    return {"platform": "x", "title": text or "تويتر", "items": out}
+
+
 def x_extract(url: str):
+    try:
+        res = x_media_fx(url)
+        if res:
+            return res
+    except Exception as e:
+        print("X fx fail", url, e)
     try:
         info = ytdlp_json(url)
     except YtdlpError as e:
         low = str(e).lower()
         print("X fail", url, e)
-        if "no video" in low:
-            raise UserError("التغريدة دي مفيهاش فيديو — البرنامج بينزّل الفيديو من X (الصور لوحدها مش مدعومة).")
+        if "no video" in low or "no video formats" in low:
+            raise UserError("التغريدة دي مفيهاش صور ولا فيديو أقدر أنزّله.")
         if "not found" in low or "404" in low or "no status" in low:
             raise UserError("التغريدة مش موجودة أو اتحذفت.")
         if "protected" in low or "private" in low or "login" in low or "authorization" in low or "nsfw" in low:
             raise UserError("التغريدة دي محمية أو محتاجة تسجيل دخول، مش هقدر أجيبها.")
-        raise UserError("X مش راضي يرجّع الفيديو من اللينك ده. جرب تاني أو جرب لينك تاني.")
+        raise UserError("X مش راضي يرجّع الملف من اللينك ده. جرب تاني.")
     except subprocess.TimeoutExpired:
         raise UserError("X اتأخر في الرد. جرب تاني.")
-
     items = []
     entries = info.get("entries") or []
     if isinstance(entries, list) and entries:
@@ -369,9 +446,8 @@ def x_extract(url: str):
         if v:
             nm = slug(info.get("uploader_id") or info.get("uploader") or "x") + "-" + str(info.get("id") or "x")
             items.append(item(v["url"], "video", nm, v["ext"], v.get("size")))
-
     if not items:
-        raise UserError("التغريدة دي مفيهاش فيديو — البرنامج بينزّل الفيديو من X (الصور لوحدها مش مدعومة).")
+        raise UserError("التغريدة دي مفيهاش صور ولا فيديو أقدر أنزّله.")
     return {"platform": "x", "title": (info.get("title") or "فيديو من X")[:120], "items": items}
 
 
