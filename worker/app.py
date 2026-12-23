@@ -723,7 +723,7 @@ async def debug(request: Request):
 
 
 @app.get("/api/file")
-def file_proxy(t: str, dl: int = 0):
+def file_proxy(t: str, dl: int = 0, request: Request = None):
     payload = unsign(t)
     if not payload:
         return JSONResponse({"ok": False, "error": "اللينك انتهت صلاحيته. اطلب الملف تاني."}, status_code=403)
@@ -731,27 +731,49 @@ def file_proxy(t: str, dl: int = 0):
     name = payload.get("n") or "file"
     if not host_ok(src):
         return JSONResponse({"ok": False, "error": "مصدر غير مسموح."}, status_code=400)
+
+    rng = None
+    if request is not None:
+        rng = request.headers.get("range")
+
     up = None
     last_err = None
     for ref in (None, "https://www.instagram.com/", "https://x.com/", "https://www.facebook.com/"):
         headers = {"User-Agent": UA_DESK}
         if ref:
             headers["Referer"] = ref
+        if rng:
+            headers["Range"] = rng
         try:
             up = urllib.request.urlopen(urllib.request.Request(src, headers=headers), timeout=30)
             break
+        except urllib.error.HTTPError as he:
+            if he.code == 416:
+                return JSONResponse({"ok": False, "error": "الجزء المطلوب مش موجود."}, status_code=416)
+            last_err = he
+            up = None
         except Exception as e:
             last_err = e
             up = None
     if up is None:
         print("FILE fail", src[:80], last_err)
         return JSONResponse({"ok": False, "error": "الملف مش راضي ينزل دلوقتي. جرب تاني."}, status_code=502)
+
     ctype = up.headers.get("Content-Type") or ("video/mp4" if name.endswith(".mp4") else "image/jpeg")
-    headers = {"Content-Type": ctype, "Cache-Control": "no-store",
-               "Content-Disposition": f"{'attachment' if dl else 'inline'}; filename*=UTF-8''{urllib.parse.quote(name)}"}
+    headers = {
+        "Content-Type": ctype,
+        "Cache-Control": "no-store",
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": f"{'attachment' if dl else 'inline'}; filename*=UTF-8''{urllib.parse.quote(name)}",
+    }
+    status = 200
     length = up.headers.get("Content-Length")
     if length:
         headers["Content-Length"] = length
+    cr = up.headers.get("Content-Range")
+    if cr:
+        headers["Content-Range"] = cr
+        status = 206
 
     def stream():
         try:
@@ -763,4 +785,4 @@ def file_proxy(t: str, dl: int = 0):
         finally:
             up.close()
 
-    return StreamingResponse(stream(), media_type=ctype, headers=headers)
+    return StreamingResponse(stream(), status_code=status, media_type=ctype, headers=headers)
